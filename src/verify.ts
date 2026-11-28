@@ -16,7 +16,7 @@
  */
 
 import { execFile } from 'node:child_process';
-import { statSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 
 import type { CompletionBlock, CompletionParseError } from './completion.ts';
@@ -32,7 +32,7 @@ export interface VerifyInput {
   rerunTimeoutMs?: number;
   /** The child's cwd: default repo for filesChanged and cwd for --rerun. */
   cwd?: string;
-  /** Explicit repo override for filesChanged resolution. */
+  /** Explicit repo override for filesChanged resolution; must sit inside the verification root. */
   repo?: string;
   /** W2-g: the brief's GATES, re-run in the child's cwd; a red gate contradicts. */
   gates?: Gate[];
@@ -80,6 +80,55 @@ const READ_ONLY_GIT = new Set([
   'cat-file', 'merge-base', 'diff-tree', 'log', 'rev-parse', 'ls-files', 'status', 'show', 'branch', 'tag', 'describe', 'shortlog',
 ]);
 
+/**
+ * Command-scoped safety config (audit pi-orch#2): repository-local config may
+ * name executable helpers — `core.fsmonitor` is run by `git status`, hooks by
+ * many commands — so every git invocation overrides them. The read-only
+ * subcommand allow-list above prevents shell/argv injection; this prevents the
+ * TARGET repository from making git execute something.
+ */
+export const GIT_SAFETY_ARGS: readonly string[] = [
+  '-c', 'core.fsmonitor=false',
+  '-c', 'core.hooksPath=/dev/null',
+  '-c', 'core.pager=cat',
+  '-c', 'core.editor=true',
+];
+
+/**
+ * The environment verify gives git: an allow-list, so no inherited `GIT_*`
+ * variable (GIT_CONFIG_COUNT/GIT_CONFIG_KEY_n, GIT_DIR, GIT_EXTERNAL_DIFF, …)
+ * can inject configuration or a helper into a read-only check. System and
+ * global config are switched off with it; the repository's own config is still
+ * read, which is why {@link GIT_SAFETY_ARGS} overrides the executable keys.
+ */
+function gitEnv(): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+    HOME: process.env.HOME ?? '/nonexistent',
+    LANG: 'C',
+    LC_ALL: 'C',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_SYSTEM: '/dev/null',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_ASKPASS: '/bin/false',
+    GIT_PAGER: 'cat',
+    GIT_EDITOR: 'true',
+  };
+}
+
+/** True when `candidate` resolves to `root` or sits inside it (symlinks followed). */
+function isInsideRoot(root: string, candidate: string): boolean {
+  try {
+    const realRoot = realpathSync(resolve(root));
+    const realCandidate = realpathSync(resolve(candidate));
+    return realCandidate === realRoot || realCandidate.startsWith(realRoot + sep);
+  } catch {
+    return false;
+  }
+}
+
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_RERUN_TIMEOUT_MS = 120_000;
 const SHA_PATTERN = /^[0-9a-f]{7,64}$/i;
@@ -94,8 +143,8 @@ export function makeNodeVerifyDeps(): VerifyDeps {
       return new Promise((resolvePromise) => {
         execFile(
           'git',
-          ['-C', options.repo, ...args],
-          { timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 },
+          [...GIT_SAFETY_ARGS, '-C', options.repo, ...args],
+          { timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, env: gitEnv() },
           (error, stdout, stderr) => {
             const exitCode = error === null ? 0 : typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : 1;
             resolvePromise({ exitCode, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
@@ -192,8 +241,6 @@ export async function verifyChild(
   }
 
   // ── commits ────────────────────────────────────────────────────────────────
-  const reposOfCommits = new Set<string>();
-  for (const commit of block.commits ?? []) reposOfCommits.add(commit.repo);
   for (const commit of block.commits ?? []) {
     const label = commit.sha;
     void label;
@@ -229,9 +276,16 @@ export async function verifyChild(
   }
 
   // ── filesChanged ───────────────────────────────────────────────────────────
-  const repoCandidates = [input.repo, reposOfCommits.size === 1 ? [...reposOfCommits][0] : undefined, input.cwd].filter(Boolean) as string[];
+  // Audit pi-orch#2: the completion block is DATA. Its claimed commit repos are
+  // never used to pick the repository file claims are checked in — a child could
+  // otherwise steer `git status` (and its executable repo config) into a
+  // repository it controls. Only parent-supplied paths are candidates, and they
+  // must sit inside the verification root (`--repo`, else the child's cwd).
+  const verificationRoot = input.repo ?? input.cwd;
+  const repoCandidates = [input.repo, input.cwd].filter(Boolean) as string[];
   let filesRepo: string | undefined;
   for (const candidate of repoCandidates) {
+    if (verificationRoot !== undefined && !isInsideRoot(verificationRoot, candidate)) continue;
     const inside = await deps.git(['rev-parse', '--is-inside-work-tree'], { repo: candidate }).catch(() => ({ exitCode: 1, stdout: '', stderr: '' }));
     if (inside.exitCode === 0 && inside.stdout.trim() === 'true') {
       filesRepo = candidate;
@@ -240,7 +294,7 @@ export async function verifyChild(
   }
   for (const file of block.filesChanged ?? []) {
     if (filesRepo === undefined) {
-      claims.push(claimRow('file', file, 'resolve a repo (from --repo, the claimed commits, or the child cwd)', 'unverifiable', 'no git repository available to check against'));
+      claims.push(claimRow('file', file, 'resolve a repo (--repo, or the child cwd, inside the verification root)', 'unverifiable', 'no git repository available to check against (a repo named only by the claimed commits is never used)'));
       continue;
     }
     if (!safeRelativePath(file, filesRepo)) {
