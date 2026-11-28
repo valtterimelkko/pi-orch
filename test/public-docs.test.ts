@@ -66,3 +66,21 @@ test('the README is honest that gates are arbitrary shell, not a read-only sandb
   assert.match(README, /not a sandbox/, 'the denylist is described as a courtesy, not a boundary');
   assert.ok(!README.includes('read-only in intent'), 'the old read-only framing is gone');
 });
+
+test('a tracked package-lock.json pins the dev dependencies (reproducible typecheck installs)', () => {
+  // Audit pi-orch#6 (hygiene): the two dev dependencies floated on caret ranges
+  // with no lockfile. Runtime dependencies stay zero; the development install is
+  // now reproducible. CI action pinning is out of scope here (no CI changes).
+  const pkg = JSON.parse(readFileSync(join(packageRoot(), 'package.json'), 'utf8')) as { devDependencies?: Record<string, string> };
+  const lock = JSON.parse(readFileSync(join(packageRoot(), 'package-lock.json'), 'utf8')) as {
+    lockfileVersion: number;
+    packages: Record<string, { version?: string; devDependencies?: Record<string, string> }>;
+  };
+  assert.ok(lock.lockfileVersion >= 3, `lockfileVersion ${lock.lockfileVersion} is npm 7+`);
+  const declared = pkg.devDependencies ?? {};
+  assert.deepEqual(lock.packages['']?.devDependencies, declared, 'the lockfile root matches package.json');
+  for (const name of Object.keys(declared)) {
+    const pinned = lock.packages[`node_modules/${name}`]?.version;
+    assert.equal(typeof pinned, 'string', `${name} is pinned to an exact version in the lockfile`);
+  }
+});
