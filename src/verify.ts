@@ -289,13 +289,24 @@ export async function verifyChild(
   // otherwise steer `git status` (and its executable repo config) into a
   // repository it controls. Only parent-supplied paths are candidates, and they
   // must sit inside the verification root (`--repo`, else the child's cwd).
-  const verificationRoot = input.repo ?? input.cwd;
   const repoCandidates = [input.repo, input.cwd].filter(Boolean) as string[];
+  const isWorkTree = async (candidate: string): Promise<boolean> => {
+    const inside = await deps.git(['rev-parse', '--is-inside-work-tree'], { repo: candidate }).catch(() => ({ exitCode: 1, stdout: '', stderr: '' }));
+    return inside.exitCode === 0 && inside.stdout.trim() === 'true';
+  };
+  // The verification root is the parent's --repo when it really is a repository,
+  // else the child's cwd. Any other candidate must sit inside it.
+  let verificationRoot: string | undefined;
+  for (const candidate of repoCandidates) {
+    if (await isWorkTree(candidate)) {
+      verificationRoot = candidate;
+      break;
+    }
+  }
   let filesRepo: string | undefined;
   for (const candidate of repoCandidates) {
     if (verificationRoot !== undefined && !isInsideRoot(verificationRoot, candidate)) continue;
-    const inside = await deps.git(['rev-parse', '--is-inside-work-tree'], { repo: candidate }).catch(() => ({ exitCode: 1, stdout: '', stderr: '' }));
-    if (inside.exitCode === 0 && inside.stdout.trim() === 'true') {
+    if (await isWorkTree(candidate)) {
       filesRepo = candidate;
       break;
     }
