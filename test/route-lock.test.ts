@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
-import { withRouteLock, routeLockPath } from '../src/route-lock.ts';
+import { withRouteLock, routeLockPath, ROUTE_LOCK_STALE_DEFAULT_CEILING_MS, ROUTE_LOCK_STALE_MARGIN_MS } from '../src/route-lock.ts';
+import { Transport } from '../src/transport.ts';
 
 /**
  * G1 correction 03 item 1: the stale-lock steal must never take a LIVE
@@ -84,4 +85,59 @@ test('a DEAD-PID lock is stolen at once', async () => {
   assert.ok(onDisk, 'the lock file existed while held');
   assert.notEqual(onDisk?.token, 'dead-token');
   assert.equal(onDisk?.pid, process.pid, 'the new holder recorded its own PID');
+});
+
+/**
+ * Audit pi-orch#4 (secaudit 2026-11-27): the steal ceiling was arithmetically
+ * lower than the guarded section's real worst case. The transport permits
+ * maxAttempts requests of requestTimeoutMs each, plus the full Retry-After
+ * budget, plus a fixed sleep between attempts; with the defaults that is
+ * 3 × 30 s + 120 s + 2 × 0.5 s = 211 s of legitimate work — against a 150 s
+ * ceiling. Age alone must therefore never take a LIVE holder's lock, and the
+ * age ceiling itself must cover that worst case plus the margin.
+ */
+
+test('a LIVE holder is never age-stolen, however old its lock looks', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'piorch-lock4-'));
+  const lockPath = routeLockPath(dir, 'route-live-old');
+  // The default ceiling's worst case is 241 s (211 s + 30 s margin); 300 s is
+  // past it. A live PID still must not be stolen from: an operator clears a
+  // genuinely wedged lock.
+  writeFileSync(lockPath, `${JSON.stringify({ token: 'live-token', pid: process.pid, at: new Date().toISOString(), key: 'route-live-old' })}\n`);
+  const backdated = new Date(Date.now() - 300_000);
+  utimesSync(lockPath, backdated, backdated);
+  await assert.rejects(
+    withRouteLock({ dir, key: 'route-live-old', timeoutMs: 400 }, async () => 'entered'),
+    (error: unknown) => {
+      assert.equal((error as { code?: string }).code, 'ROUTE_LOCK_TIMEOUT');
+      assert.match((error as Error).message, /remove the stale lock file/, 'the message names the manual escape hatch');
+      return true;
+    },
+  );
+});
+
+test('the steal ceiling covers the guarded section worst case at the 30 s / 3 / 120 s defaults', async () => {
+  const { guardedRequestCeilingMs } = new Transport({ socketPath: '/tmp/does-not-matter.sock', token: 'sk-test-FAKE' });
+  // 3 attempts × 30 s + 120 s Retry-After budget + 2 × 500 ms retry sleeps.
+  assert.equal(guardedRequestCeilingMs, 211_000);
+  assert.equal(ROUTE_LOCK_STALE_DEFAULT_CEILING_MS, guardedRequestCeilingMs + ROUTE_LOCK_STALE_MARGIN_MS);
+  assert.equal(ROUTE_LOCK_STALE_DEFAULT_CEILING_MS, 241_000);
+  const custom = new Transport({ socketPath: '/tmp/does-not-matter.sock', token: 'sk-test-FAKE', requestTimeoutMs: 5_000, retry: { maxAttempts: 5, maxTotalWaitMs: 60_000 } });
+  assert.equal(custom.guardedRequestCeilingMs, 5 * 5_000 + 60_000 + 4 * 500);
+});
+
+test('age alone steals only past the worst-case ceiling (an unreadable holder PID at 200 s vs 300 s)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'piorch-lock4-'));
+  const lockPath = routeLockPath(dir, 'route-aged');
+  writeFileSync(lockPath, 'not json: no readable holder pid\n');
+  const young = new Date(Date.now() - 200_000); // inside 241 s: a legitimate holder may still be working
+  utimesSync(lockPath, young, young);
+  await assert.rejects(
+    withRouteLock({ dir, key: 'route-aged', timeoutMs: 300 }, async () => 'entered'),
+    (error: unknown) => (error as { code?: string }).code === 'ROUTE_LOCK_TIMEOUT',
+  );
+  const wedged = new Date(Date.now() - 300_000); // past 241 s: presumed wedged
+  utimesSync(lockPath, wedged, wedged);
+  const result = await withRouteLock({ dir, key: 'route-aged', timeoutMs: 2_000 }, async () => 'entered-after-ceiling');
+  assert.equal(result, 'entered-after-ceiling');
 });

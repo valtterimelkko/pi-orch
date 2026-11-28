@@ -338,9 +338,16 @@ function sameConditions(a: Array<Record<string, unknown>>, b: Array<Record<strin
 
 /**
  * Correction 04 item 5: an ACTIVE watch is reused only when its conditions are
- * compatible (semantically equal). Otherwise: replace only a watch this client
- * owns (same label); a foreign watch yields an explicit watch_conflict — never
- * a silent run to the deadline, never a replaced foreign observer.
+ * compatible (semantically equal) AND carry no RELATIVE deadline. A deadline's
+ * `afterSeconds` clock started when its watch was registered, so reusing it
+ * would hand this wait someone else's — possibly spent — window and settle
+ * early (audit pi-orch#5; the lane runner's D18 note documents the same failure
+ * mode). Otherwise: replace only a watch this client owns (same label); a
+ * foreign watch yields an explicit watch_conflict — never a silent run to the
+ * deadline, never a replaced foreign observer. A watch with semantically equal
+ * conditions is the SAME wait shape, so with a relative deadline in it the
+ * replace path is taken: that resets the clock for this wait instead of
+ * finishing on an old one.
  */
 async function registerOrReuse(
   sessionId: string,
@@ -354,14 +361,20 @@ async function registerOrReuse(
     if (existing && existing.status === 'active') {
       const existingShapes = ((existing.conditions ?? []) as Array<{ spec?: Record<string, unknown> }>).map((state) => conditionShape((state.spec ?? state) as WatchConditionSpec));
       const wantedShapes = conditions.map((condition) => conditionShape(condition));
-      if (sameConditions(existingShapes, wantedShapes)) {
+      const sameShape = sameConditions(existingShapes, wantedShapes);
+      // Relative deadlines are never reusable state (their clock belongs to the
+      // registration that created them).
+      const reusable = sameShape && !conditions.some((condition) => condition.afterSeconds !== undefined);
+      if (reusable) {
         return { watchId: existing.watchId };
       }
       if (label !== undefined && existing.label === label) {
         // Our own watch from a previous attempt: replace it.
-      } else {
+      } else if (!sameShape) {
         return { conflict: `session ${sessionId} has an active watch${existing.label ? ` labelled '${existing.label}'` : ''} with incompatible conditions; the client never replaces foreign watches` };
       }
+      // else: same shape with a relative deadline — replace it so THIS wait
+      // gets its own full window (see the note above).
     }
   }
   const body: Record<string, unknown> = { conditions };

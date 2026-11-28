@@ -9,6 +9,15 @@
  * `- <command> → <expected exit>` (the ASCII `->` is accepted too). The block
  * ends at the first blank line after the first gate, or at the first line that
  * is not a bullet. `verify --gates-file` re-runs every gate and compares exits.
+ *
+ * TRUST MODEL (audit pi-orch#3): a gate is an ARBITRARY SHELL COMMAND run with
+ * `/bin/bash -c` in the pi-orch process — the parent's context, the caller's
+ * privileges. A GATES block is trusted, parent-authored text; it is not a
+ * read-only or sandboxed verification format. The denylist below refuses four
+ * obviously destructive spellings as a courtesy against mistakes. It is NOT a
+ * boundary: `git clean -fd`, `rm -rf ~`, interpreters, command substitution,
+ * package scripts and countless other forms pass it. Anyone who can write the
+ * brief (or a lane brief) can run code as the parent.
  */
 
 export interface Gate {
@@ -57,7 +66,7 @@ const REFUSED: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /\bnpm\s+(?:ci|install|i)\b/, reason: "contains 'npm ci'/'npm install' (verify never changes installed dependencies)" },
 ];
 
-/** Why a gate command may not be run by the read-only verifier, or undefined when it may. */
+/** Why a gate command may not be run by this process (a literal denylist hit — not a safety boundary), or undefined when it may. */
 export function gateRefusal(command: string): string | undefined {
   const normalised = command.replace(/\s+/g, ' ');
   for (const { pattern, reason } of REFUSED) {

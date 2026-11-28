@@ -10,6 +10,10 @@
  * and exit code 24, unless the user sets `PI_ORCH_ALLOW_REMOTE_API_BASE=1`
  * explicitly — and even then only `https:` is accepted: plain `http:` to a
  * remote host would put the token on the wire in clear text.
+ *
+ * Only `http:` and `https:` are transport schemes at all, on any host: the
+ * transport picks its client module from the scheme and defaults the port from
+ * it (443 for https), so a `https:` base is really TLS (audit pi-orch#1).
  */
 
 /** Distinct, documented exit code for a refused API base. */
@@ -43,6 +47,11 @@ export function assertApiBaseAllowed(apiBase: string, options: { allowRemote?: b
     url = new URL(apiBase);
   } catch {
     throw new ApiBaseRefusedError(`refusing API base '${apiBase}': not a valid URL`);
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new ApiBaseRefusedError(
+      `refusing API base '${apiBase}': only http: and https: are transport schemes (got ${url.protocol || 'no scheme'})`,
+    );
   }
   if (isLoopbackHost(url.hostname)) return apiBase;
   if (options.allowRemote !== true) {

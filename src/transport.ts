@@ -1,7 +1,9 @@
 /**
- * HTTP transport over the Internal API: Unix socket (or an http base for
+ * HTTP transport over the Internal API: Unix socket (or an http(s) base for
  * tests/odd deployments), bearer-token auth, bounded Retry-After budget for
- * 429/503 admission refusals. Zero runtime dependencies — node:http only.
+ * 429/503 admission refusals. Zero runtime dependencies — node:http for the
+ * Unix socket and loopback http bases, node:https whenever the base's scheme is
+ * `https:` (an allowed remote base MUST really be TLS; audit pi-orch#1).
  *
  * Retry policy: a 429/503 that carries Retry-After is "wait and retry" (the
  * refusal happens before any receipt/runtime work, and prompt dispatches carry
@@ -10,11 +12,15 @@
  * outcome instead of looping.
  */
 
-import { request } from 'node:http';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { readFileSync } from 'node:fs';
 import { ApiError, parseApiError } from './parsers.ts';
 import { assertCredentialPathOutsideRepo } from './credentials.ts';
-import { assertApiBaseAllowed } from './api-base.ts';
+import { ApiBaseRefusedError, assertApiBaseAllowed } from './api-base.ts';
+
+/** The fixed sleep between transport attempts (counted in the guarded-request ceiling). */
+export const RETRY_SLEEP_MS = 500;
 
 export interface TransportConfig {
   socketPath?: string;
@@ -71,12 +77,17 @@ export class Transport {
 
   /**
    * G1 correction 03: the longest duration a single guarded request can
-   * legitimately take — one request timeout plus the full Retry-After wait
-   * budget. Consumers that guard request spans with local locks derive their
-   * staleness ceiling from this instead of hard-coding one.
+   * legitimately take. Consumers that guard request spans with local locks
+   * derive their staleness ceiling from this instead of hard-coding one.
+   *
+   * Audit pi-orch#4: the real worst case is every attempt burning a full
+   * request timeout (`maxAttempts * requestTimeoutMs`), the whole Retry-After
+   * budget spent, and the fixed retry sleep between attempts. The earlier
+   * `timeout + budget` under-counted it, so a live holder's lock could be
+   * stolen by age while it was still inside a legitimate create.
    */
   get guardedRequestCeilingMs(): number {
-    return this.requestTimeoutMs + this.retry.maxTotalWaitMs;
+    return this.retry.maxAttempts * this.requestTimeoutMs + this.retry.maxTotalWaitMs + Math.max(0, this.retry.maxAttempts - 1) * RETRY_SLEEP_MS;
   }
 
   constructor(config: TransportConfig) {
@@ -113,7 +124,7 @@ export class Transport {
         // the caller reconciles instead of duplicating the action.
         const safeToRepeat = options._idempotent === true || method === 'GET' || method === 'DELETE' || method === 'HEAD';
         if (safeToRepeat && attempt < retry.maxAttempts && totalWaited < retry.maxTotalWaitMs) {
-          await sleep(500);
+          await sleep(RETRY_SLEEP_MS);
           continue;
         }
         throw new TransportError(`pi-orch: ${method} ${path} failed after ${attempt} attempt(s): ${(error as Error).message}`, error as Error);
@@ -164,11 +175,12 @@ export class Transport {
         outgoing.destroy(new Error(`request timed out after ${timeoutMs}ms`));
       }, timeoutMs);
 
-      const basePath = this.apiBase ? new URL(this.apiBase).pathname.replace(/\/$/, '') : '';
-      const fullPath = `${basePath}${path}`;
-      const outgoing = request(
-        this.apiBase
-          ? { ...urlOptions(this.apiBase), path: fullPath, method, headers }
+      const target = this.apiBase === undefined ? undefined : apiBaseTarget(this.apiBase);
+      const fullPath = `${target?.basePath ?? ''}${path}`;
+      const send = target?.protocol === 'https:' ? httpsRequest : httpRequest;
+      const outgoing = send(
+        target !== undefined
+          ? { host: target.host, port: target.port, path: fullPath, method, headers }
           : { socketPath: this.socketPath, path: fullPath, method, headers },
         (incoming) => {
           const chunks: Buffer[] = [];
@@ -196,9 +208,33 @@ export class Transport {
   }
 }
 
-function urlOptions(apiBase: string): { host: string; port?: number; protocol?: string } {
+/**
+ * The transport target for an HTTP(S) API base: the scheme decides the client
+ * module and the default port (443 for `https:`, 80 for `http:`). A portless
+ * `https://host` base must reach 443 over TLS, not 80 in clear text
+ * (audit pi-orch#1). `assertApiBaseAllowed` has already vetted the base.
+ */
+export interface ApiBaseTarget {
+  protocol: 'http:' | 'https:';
+  host: string;
+  port: number;
+  /** The base path without a trailing slash ('' for a bare host). */
+  basePath: string;
+}
+
+export function apiBaseTarget(apiBase: string): ApiBaseTarget {
   const url = new URL(apiBase);
-  return { host: url.hostname, port: url.port === '' ? undefined : Number(url.port) };
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new ApiBaseRefusedError(`refusing API base '${apiBase}': only http: and https: are transport schemes`);
+  }
+  const protocol = url.protocol;
+  const defaultPort = protocol === 'https:' ? 443 : 80;
+  return {
+    protocol,
+    host: url.hostname,
+    port: url.port === '' ? defaultPort : Number(url.port),
+    basePath: url.pathname.replace(/\/$/, ''),
+  };
 }
 
 export function parseRetryAfter(headerValue: string | string[] | undefined): number | undefined {

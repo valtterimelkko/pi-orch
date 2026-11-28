@@ -43,7 +43,7 @@ import { waitOnChild, waitOnChildren, type WaitOutcome, type WaitDeps, type Wait
 import { limitFor, liveReason, resolveRouteLimits, routeOfSession, validateLimitValue, RouteLimitError, RouteLimitWaitDeadlineError, advertisedProfileCapacity, profileCapacityFull, profileIdOfSelector, type RouteLimitProfile } from './route-limits.ts';
 import { SpawnLedger, defaultLedgerPath } from './spawn-ledger.ts';
 import { validateGoalFields, GoalFieldValidationError, NATIVE_PARENT_ID_PATTERN } from './builders.ts';
-import { withRouteLock, ROUTE_LOCK_STALE_MARGIN_MS } from './route-lock.ts';
+import { withRouteLock, ROUTE_LOCK_STALE_MARGIN_MS, ROUTE_LOCK_STALE_DEFAULT_CEILING_MS } from './route-lock.ts';
 import { dirname } from 'node:path';
 
 export interface ClientConfig {
@@ -325,14 +325,14 @@ export class PiOrchClient {
   }
 
   /**
-   * Correction 03 item 1: how long an unattended lock file may sit before it
-   * is considered wedged — the transport's guarded-request ceiling (request
-   * timeout + Retry-After budget) plus a margin. Stealing still requires the
-   * recorded holder PID to be dead first.
+   * Correction 03 item 1 / audit pi-orch#4: how long an unreadable-holder lock
+   * file may sit before it is presumed wedged — the transport's worst-case
+   * guarded duration (every attempt's timeout, the Retry-After budget, the
+   * retry sleeps) plus a margin. A live holder PID is never stolen from.
    */
   private get routeLockStaleMs(): number {
     const ceiling = (this.transport as { guardedRequestCeilingMs?: number }).guardedRequestCeilingMs;
-    return (typeof ceiling === 'number' ? ceiling : 30_000 + 120_000) + ROUTE_LOCK_STALE_MARGIN_MS;
+    return typeof ceiling === 'number' ? ceiling + ROUTE_LOCK_STALE_MARGIN_MS : ROUTE_LOCK_STALE_DEFAULT_CEILING_MS;
   }
 
   /** The gate for one spawn/prompt call, with the Claude profile it belongs to

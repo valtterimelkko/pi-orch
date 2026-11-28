@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { waitOnChild, waitOnChildren, type WaitDeps, type WaitOutcome } from '../src/wait.ts';
-import { agentEnd, goalEnd, goalPaused } from '../src/builders.ts';
+import { agentEnd, deadlineCondition, goalEnd, goalPaused } from '../src/builders.ts';
 import { applyGoalObjectiveTemplate } from '../src/completion-template.ts';
 import type { Receipt } from '../src/parsers.ts';
 
@@ -640,4 +640,59 @@ test('waitOnChildren --any returns the first child to settle', async () => {
   assert.equal(result.children.length, 1);
   assert.equal(result.children[0]?.sessionId, 'c2');
   assert.equal(result.children[0]?.outcome?.kind, 'completed');
+});
+
+/**
+ * Audit pi-orch#5 (secaudit 2026-11-27): a server-side RELATIVE deadline
+ * (`afterSeconds`) starts its clock when the watch is REGISTERED. Reusing an
+ * active watch because its conditions "look the same" therefore hands a new
+ * wait someone else's — possibly already spent — window, and it can settle
+ * early. The lane runner already forces a fresh registration on resume for
+ * exactly this reason (D18); the general wait path must not reuse a watch whose
+ * conditions include a relative deadline.
+ */
+test('a watch carrying a relative deadline is never reused: the wait registers its own clock', async () => {
+  const { deps, state } = makeDeps();
+  const deadline = deadlineCondition(60, 'deadline-old');
+  const outcome = await waitOnChild({
+    sessionId: 'child',
+    // Identical nominal conditions, but the surviving watch's clock started for
+    // an EARLIER wait (it may already have fired).
+    conditions: [deadlineCondition(60, 'deadline-new')],
+    deadlineMs: 600_000,
+    sliceMs: 5_000,
+    deps: {
+      ...deps,
+      async getWatch() {
+        return { watchId: 'watch-old', status: 'active', conditions: [{ id: 'deadline-old', spec: { ...deadline } as Record<string, unknown> }] };
+      },
+      async longPoll() {
+        return { kind: 'fired' as const, body: firingBody([{ conditionId: 'deadline-new', firedAt: 1, eventType: 'deadline', evidence: 'deadline reached' }], 1) };
+      },
+    },
+  });
+  assert.equal(state.registrations, 1, 'a relative deadline is not reusable state: a fresh watch was registered');
+  assert.equal(state.lastRegistrationBody && (state.lastRegistrationBody as { conditions?: unknown[] }).conditions?.length, 1);
+  assert.equal(outcome.kind, 'deadline');
+});
+
+test('an event watch with no relative deadline is still reused (the reuse path is intact)', async () => {
+  const { deps, state } = makeDeps();
+  const outcome = await waitOnChild({
+    sessionId: 'child',
+    conditions: [agentEnd()],
+    deadlineMs: 600_000,
+    sliceMs: 5_000,
+    deps: {
+      ...deps,
+      async getWatch() {
+        return { watchId: 'watch-child', status: 'active', conditions: [{ id: 'done-1', spec: { type: 'event_type', eventType: 'agent_end', once: true } }] };
+      },
+      async longPoll() {
+        return { kind: 'fired' as const, body: firingBody([{ conditionId: 'done', firedAt: 1, eventType: 'agent_end', evidence: 'end' }], 1) };
+      },
+    },
+  });
+  assert.equal(state.registrations, 0, 'an event-only watch is still reused');
+  assert.equal(outcome.kind, 'completed');
 });

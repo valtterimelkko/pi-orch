@@ -284,6 +284,14 @@ interface LaneState {
   /** Steps whose NEXT wait must not use the run-receipt shortcut (a question parked them). */
   omitRunIdFor: string[];
   /**
+   * Audit pi-orch#3: the identity of the `GATES:` block this lane was FIRST
+   * loaded with (command + expected exit, not the file's bytes). A resumed run
+   * refuses a changed block rather than executing gates the original run never
+   * saw. Absent only in a state file written before the pin existed; it is then
+   * recorded on the next run.
+   */
+  gatesHash?: string;
+  /**
    * D18: wait steps whose server-side watch ledger must NOT be reused by the
    * next attempt. The ledger is cumulative and a cursor-less wait is served
    * every firing already recorded, so a parked attempt (a fired `deadline`, a
@@ -298,6 +306,15 @@ interface LaneState {
 
 function freshState(lane: string, at: string): LaneState {
   return { schema: LANE_STATE_SCHEMA, lane, step: 'new', steps: {}, watches: {}, runs: {}, counters: { corrections: 0, reviewRounds: 0 }, baselines: {}, questionsReported: [], omitRunIdFor: [], staleWatches: [], updatedAt: at };
+}
+
+/**
+ * The pinned identity of a `GATES:` block: the ordered (command, expected exit)
+ * pairs. Formatting, comments and backticks do not change it; a swapped command
+ * does. See `LaneState.gatesHash`.
+ */
+function gatesIdentity(gates: Gate[]): string {
+  return createHash('sha256').update(JSON.stringify(gates.map((gate) => [gate.command, gate.expectedExit]))).digest('hex');
 }
 
 function readState(path: string, lane: string, at: string): LaneState {
@@ -403,6 +420,24 @@ export async function runLane(options: LaneRunOptions, deps: LaneDeps): Promise<
         throw new HookFailure(error);
       }
     };
+
+    // Audit pi-orch#3: the lane's `GATES:` block is arbitrary shell run in THIS
+    // process (the parent's context), and the lane directory is also where a
+    // child leaves its question files. Pin the block on the first load and
+    // refuse to resume with a changed one — a resumed run never executes gates
+    // the original run did not pin. Reformatting (backticks, `->`) is not a
+    // change: the identity is command + expected exit.
+    const currentGatesHash = gatesIdentity(lane.gates);
+    if (state.gatesHash === undefined) {
+      state.gatesHash = currentGatesHash;
+      persist();
+    } else if (state.gatesHash !== currentGatesHash) {
+      return finish({
+        exitCode: 2,
+        stderr: `pi-orch lane: brief.md's GATES: block changed since this lane first ran (pinned ${state.gatesHash.slice(0, 12)}…, now ${currentGatesHash.slice(0, 12)}…). A resumed run never executes gates the original run did not pin — restore the recorded block, or start a new lane directory for a new gate set.`,
+        json: options.json,
+      });
+    }
 
     /** Run (or replay) one named step. A cached receipt short-circuits it. */
     const step = async (key: string, opts: { nonIdempotent?: boolean }, action: () => Promise<Record<string, any>>): Promise<Record<string, any>> => {

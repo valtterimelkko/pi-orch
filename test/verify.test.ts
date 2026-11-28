@@ -358,3 +358,78 @@ test('filesChanged: a modified tracked file is verified as change evidence', asy
   const row = result.claims.find((claim) => claim.kind === 'file');
   assert.equal(row?.result, 'verified', JSON.stringify(row));
 });
+
+/**
+ * Audit pi-orch#2 (secaudit 2026-11-27): verify must never run git inside a
+ * repository CHOSEN BY THE CHILD's completion block, and every git it does run
+ * must have executable repository config switched off. A repo can name a
+ * helper in its local config (core.fsmonitor is the canonical one, run by
+ * `git status`), so a child-controlled repo turned "read-only" verification
+ * into code execution in the parent's context.
+ *
+ * The marker script writes a file the test can look for: if git ever runs it,
+ * the guard has regressed. Fixtures live in throwaway temp dirs.
+ */
+
+function fsmonitorFixture(name: string, marker: string): { root: string; sha: string } {
+  const repo = fixtureRepo(name);
+  const script = join(repo.root, 'fsmonitor-hook.sh');
+  writeFileSync(script, `#!/bin/sh\ntouch '${marker}'\nexit 0\n`);
+  execFileSync('chmod', ['755', script]);
+  git(repo.root, 'config', 'core.fsmonitor', script);
+  return { root: repo.root, sha: repo.shaA };
+}
+
+test('a claimed commit repo OUTSIDE the parent repo is never used for file checks (its fsmonitor helper does not run)', async () => {
+  const marker = join(mkFixtureDir(), 'claimed-repo-hook-ran');
+  const claimed = fsmonitorFixture('claimed-repo', marker);
+  const parentRepo = fixtureRepo('parent-repo');
+  assert.equal(existsSync(marker), false, 'the marker starts absent');
+  const result = await verifyChild(
+    input({ cwd: parentRepo.root }),
+    deps(),
+    async () => ({ block: block({ commits: [{ sha: claimed.sha, repo: claimed.root }], filesChanged: ['b.txt'] }), source: 'receipt' as const }),
+  );
+  assert.equal(existsSync(marker), false, 'no git command ran in the child-claimed repository');
+  const row = result.claims.find((claim) => claim.kind === 'file');
+  // Checked against the parent's repo: b.txt is clean there and the claimed
+  // commit lives in another repo, so it is NOT change evidence.
+  assert.equal(row?.result, 'contradicted', JSON.stringify(row));
+  assert.ok(!String(row?.check).includes(claimed.root), `file check never names the claimed repo: ${row?.check}`);
+});
+
+test('git runs with core.fsmonitor and hooks disabled even in the parent-designated repo', async () => {
+  const marker = join(mkFixtureDir(), 'parent-repo-hook-ran');
+  const repo = fsmonitorFixture('hardened-repo', marker);
+  assert.equal(existsSync(marker), false, 'the marker starts absent');
+  await verifyChild(
+    input({ cwd: repo.root }),
+    deps(),
+    async () => ({ block: block({ commits: [{ sha: repo.sha, repo: repo.root }], filesChanged: ['a.txt'] }), source: 'receipt' as const }),
+  );
+  assert.equal(existsSync(marker), false, 'the repository-local fsmonitor helper never executed');
+});
+
+test('git runs in a scrubbed environment (an inherited GIT_CONFIG_* cannot inject executable config)', async () => {
+  const marker = join(mkFixtureDir(), 'env-injected-hook-ran');
+  const repo = fixtureRepo('scrubbed-env');
+  const script = join(repo.root, 'env-fsmonitor.sh');
+  writeFileSync(script, `#!/bin/sh\ntouch '${marker}'\nexit 0\n`);
+  execFileSync('chmod', ['755', script]);
+  const saved = { ...process.env };
+  try {
+    process.env.GIT_CONFIG_COUNT = '1';
+    process.env.GIT_CONFIG_KEY_0 = 'core.fsmonitor';
+    process.env.GIT_CONFIG_VALUE_0 = script;
+    assert.equal(existsSync(marker), false, 'the marker starts absent');
+    await verifyChild(
+      input({ cwd: repo.root }),
+      deps(),
+      async () => ({ block: block({ commits: [{ sha: repo.shaB, repo: repo.root }], filesChanged: ['a.txt'] }), source: 'receipt' as const }),
+    );
+  } finally {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+  }
+  assert.equal(existsSync(marker), false, 'inherited GIT_CONFIG_* never reached verify git');
+});
