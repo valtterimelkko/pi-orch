@@ -19,6 +19,9 @@ import { ApiError, parseApiError } from './parsers.ts';
 import { assertCredentialPathOutsideRepo } from './credentials.ts';
 import { ApiBaseRefusedError, assertApiBaseAllowed } from './api-base.ts';
 
+/** The fixed sleep between transport attempts (counted in the guarded-request ceiling). */
+export const RETRY_SLEEP_MS = 500;
+
 export interface TransportConfig {
   socketPath?: string;
   /** Alternative to the socket, e.g. http://127.0.0.1:8080 (loopback only; see api-base.ts). */
@@ -74,12 +77,17 @@ export class Transport {
 
   /**
    * G1 correction 03: the longest duration a single guarded request can
-   * legitimately take — one request timeout plus the full Retry-After wait
-   * budget. Consumers that guard request spans with local locks derive their
-   * staleness ceiling from this instead of hard-coding one.
+   * legitimately take. Consumers that guard request spans with local locks
+   * derive their staleness ceiling from this instead of hard-coding one.
+   *
+   * Audit pi-orch#4: the real worst case is every attempt burning a full
+   * request timeout (`maxAttempts * requestTimeoutMs`), the whole Retry-After
+   * budget spent, and the fixed retry sleep between attempts. The earlier
+   * `timeout + budget` under-counted it, so a live holder's lock could be
+   * stolen by age while it was still inside a legitimate create.
    */
   get guardedRequestCeilingMs(): number {
-    return this.requestTimeoutMs + this.retry.maxTotalWaitMs;
+    return this.retry.maxAttempts * this.requestTimeoutMs + this.retry.maxTotalWaitMs + Math.max(0, this.retry.maxAttempts - 1) * RETRY_SLEEP_MS;
   }
 
   constructor(config: TransportConfig) {
@@ -116,7 +124,7 @@ export class Transport {
         // the caller reconciles instead of duplicating the action.
         const safeToRepeat = options._idempotent === true || method === 'GET' || method === 'DELETE' || method === 'HEAD';
         if (safeToRepeat && attempt < retry.maxAttempts && totalWaited < retry.maxTotalWaitMs) {
-          await sleep(500);
+          await sleep(RETRY_SLEEP_MS);
           continue;
         }
         throw new TransportError(`pi-orch: ${method} ${path} failed after ${attempt} attempt(s): ${(error as Error).message}`, error as Error);

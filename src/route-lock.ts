@@ -8,11 +8,15 @@
  * held ONLY across the count and the create POST (the correction's rule),
  * with a bounded wait and a clear error on lock timeout. The holder records
  * its PID and token in the file. A lock is stolen only when the recorded
- * holder PID is DEAD (`process.kill(pid, 0)` → ESRCH), or the lock is older
- * than a ceiling well above the maximum guarded duration, derived from the
- * transport config (request timeout + retry budget; the client adds the
- * margin). It never spans a --wait-for-slot wait — the wait happens OUTSIDE
- * the lock and the next attempt re-counts under a fresh lock.
+ * holder PID is DEAD (`process.kill(pid, 0)` → ESRCH); a LIVE holder is never
+ * stolen from, however old its lock looks. The age rule ("presumed wedged")
+ * applies only to a lock whose holder PID cannot be read, and its ceiling is
+ * derived from the transport's worst-case guarded duration — every attempt's
+ * request timeout, the Retry-After budget and the fixed sleeps — plus a margin
+ * (audit pi-orch#4). A genuinely wedged live lock is cleared by hand; the
+ * timeout message names the file. It never spans a --wait-for-slot wait — the
+ * wait happens OUTSIDE the lock and the next attempt re-counts under a fresh
+ * lock.
  */
 
 import { createHash } from 'node:crypto';
@@ -20,10 +24,17 @@ import { closeSync, mkdirSync, openSync, readFileSync, rmSync, unlinkSync, write
 import { join } from 'node:path';
 
 const POLL_MS = 25;
-/** Margin over the transport's guarded-request ceiling (timeout + retry budget). */
+/** Margin over the transport's guarded-request ceiling (worst case + retry budget). */
 export const ROUTE_LOCK_STALE_MARGIN_MS = 30_000;
-/** Fallback ceiling when the transport does not expose one (defaults: 30 s request timeout + 120 s retry budget). */
-export const ROUTE_LOCK_STALE_DEFAULT_CEILING_MS = 150_000;
+/**
+ * Fallback age ceiling when the transport does not expose one, and the value
+ * documented for the defaults: `maxAttempts * requestTimeoutMs + maxTotalWaitMs
+ * + fixed retry sleeps + margin` = 3 × 30 s + 120 s + 2 × 0.5 s + 30 s. The age
+ * rule is a last resort for a lock whose holder PID cannot be read; a LIVE
+ * holder is never stolen from, whatever its age (audit pi-orch#4).
+ */
+export const ROUTE_LOCK_STALE_DEFAULT_CEILING_MS =
+  3 * 30_000 + 120_000 + 2 * 500 + ROUTE_LOCK_STALE_MARGIN_MS;
 
 export class RouteLockTimeoutError extends Error {
   readonly code = 'ROUTE_LOCK_TIMEOUT';
@@ -75,18 +86,21 @@ export async function withRouteLock<T>(
       if (fd !== undefined) { try { closeSync(fd); } catch { /* already closed */ } fd = undefined; }
       const code = (error as { code?: string }).code;
       if (code !== 'EEXIST') throw error;
-      // Steal only from a DEAD holder (correction 03 item 1) — never from a
-      // live one, whatever its age. As a last resort, a lock older than the
-      // guarded-duration ceiling (timeout + retry budget + margin) is
-      // presumed wedged and stolen even if its PID were somehow probeable.
+      // Steal only from a DEAD holder — never from a live one, whatever its
+      // age (audit pi-orch#4: the guarded section can legitimately outlast any
+      // fixed window, and ageing a live holder's lock out is how two processes
+      // end up counting and creating at once). The age rule applies only when
+      // the holder PID cannot be read, and its ceiling covers the transport's
+      // real worst case; a genuinely wedged LIVE lock is cleared by hand.
       let stolen = false;
+      let holderPid: number | undefined;
       try {
         const holder = JSON.parse(readFileSync(path, 'utf8')) as { pid?: number };
-        if (typeof holder.pid === 'number') {
-          if (!pidAlive(holder.pid)) stolen = true;
-        }
+        if (typeof holder.pid === 'number') holderPid = holder.pid;
       } catch { /* unreadable file: fall through to the age rule */ }
-      if (!stolen) {
+      if (holderPid !== undefined) {
+        if (!pidAlive(holderPid)) stolen = true;
+      } else {
         try {
           const age = Date.now() - statSync(path).mtimeMs;
           if (age > staleMs) stolen = true;
