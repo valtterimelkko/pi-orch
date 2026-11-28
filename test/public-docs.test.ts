@@ -60,3 +60,9 @@ test('package.json is publication-ready metadata', () => {
   assert.equal((pkg.devDependencies as Record<string, string>).typescript?.startsWith('^5.'), true);
   assert.equal((pkg.dependencies ?? undefined), undefined, 'zero runtime dependencies');
 });
+
+test('the README is honest that gates are arbitrary shell, not a read-only sandbox', () => {
+  assert.match(README, /arbitrary shell/, 'the README says plainly that a gate is arbitrary shell');
+  assert.match(README, /not a sandbox/, 'the denylist is described as a courtesy, not a boundary');
+  assert.ok(!README.includes('read-only in intent'), 'the old read-only framing is gone');
+});

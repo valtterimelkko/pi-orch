@@ -239,8 +239,11 @@ Verbs:
        [--gate-timeout S]              of a brief in the child's cwd (or --cwd), default
                                        1800s per gate; a gate whose exit differs →
                                        contradicted (20) with expected/actual and the
-                                       last 20 output lines; a gate that pushes, hard-resets,
-                                       runs rm -rf at the root, or npm ci/install is
+                                       last 20 output lines. A GATE IS ARBITRARY SHELL
+                                       run in this process with your privileges — trust
+                                       the brief it comes from. The literal denylist
+                                       (git push, hard reset, rm -rf /, npm
+                                       ci/install) is a courtesy, NOT a sandbox: a hit is
                                        REFUSED (not run) → unverifiable (21)
   lane run <lane-dir> [--dry-run]      the lane runner: for ONE lane, spawn the implementer,
        [--continue correction]         register the watch, dispatch (goal or prompt) from

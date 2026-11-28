@@ -526,3 +526,42 @@ test('W4a review-3: the question sentinel is an end-anchored line pattern, not a
   assert.ok(re.test(`thinking...\n${QUESTION_SENTINEL}\n`));
   assert.ok(!re.test(`print the line ${QUESTION_SENTINEL} on its own line, and end your turn.`));
 });
+
+/**
+ * Audit pi-orch#3 (secaudit 2026-11-27): the runner re-read the lane's
+ * `GATES:` block from brief.md on every invocation, so a resumed run executed
+ * whatever the file said at that moment — and a child that can write in the
+ * lane directory (it leaves NN-question.md there) could change what the parent
+ * then ran. The block is pinned when the lane is first loaded; a resumed run
+ * refuses a changed block instead of executing it.
+ */
+
+test('a resumed run refuses a brief whose GATES block changed (the gate block is pinned)', async () => {
+  const { dir } = makeLaneDir();
+  const first = await runLane({ laneDir: dir }, deps(new FakeWorld(dir)));
+  assert.equal(first.exitCode, 0, first.stderr);
+  const state = readJson(join(dir, 'runner-state.json'));
+  assert.equal(typeof state.gatesHash, 'string', 'the gate block is pinned in runner-state.json');
+
+  writeFileSync(join(dir, 'brief.md'), '# Brief\n\nImplement the thing.\n\nGATES:\n- echo tampered -> 0\n');
+  const tampered = new FakeWorld(dir);
+  const second = await runLane({ laneDir: dir }, deps(tampered));
+  assert.equal(second.exitCode, 2, `a changed gate block is a refusal, not a run: ${second.stdout} ${second.stderr}`);
+  assert.match(second.stderr ?? '', /GATES/);
+  assert.match(second.stderr ?? '', /changed|differ|never executes|pin/);
+  assert.equal(tampered.spawns.length, 0, 'nothing is spawned for a changed gate block');
+  assert.equal(tampered.verifyCalls.length, 0, 'the changed gate block is never executed');
+});
+
+test('a resumed run with an unchanged brief still replays to DONE', async () => {
+  const { dir } = makeLaneDir();
+  const first = await runLane({ laneDir: dir }, deps(new FakeWorld(dir)));
+  assert.equal(first.exitCode, 0, first.stderr);
+  // Reformatting the gate lines (backticks, `->`) is not a change: the pinned
+  // identity is the command + expected exit, not the file's bytes.
+  writeFileSync(join(dir, 'brief.md'), '# Brief\n\nImplement the thing.\n\nGATES:\n- env NODE_ENV=test npm test -> 0\n- `npm run typecheck` → 0\n');
+  const replayed = new FakeWorld(dir);
+  const second = await runLane({ laneDir: dir }, deps(replayed));
+  assert.equal(second.exitCode, 0, second.stderr);
+  assert.equal(replayed.spawns.length, 0, 'a completed lane replays from its receipts');
+});

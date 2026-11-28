@@ -1,14 +1,22 @@
 /**
  * C3b item 3 — `verify`: re-check the cheap facts of a child's completion
- * block against the filesystem. READ-ONLY by construction:
- *   - git runs through an allow-list of read-only subcommands, spawned with
- *     argv arrays (never a shell), so block content can never inject anything;
- *   - claimed files are only ever probed (change evidence from claimed-commit
- *     diffs and the working tree), never written;
- *   - the ONLY command ever executed is the one the PARENT names explicitly
- *     with `--rerun "<cmd>"` (run in the child's cwd, bounded by a timeout) —
- *     commands claimed by the child are recorded, never re-run automatically;
- *   - no network, no writes, no mutation of any repository state.
+ * block against the filesystem.
+ *
+ * WHAT IS READ-ONLY, AND WHAT IS NOT (audit pi-orch#3):
+ *   - the CLAIM CHECKS are read-only: git runs through an allow-list of
+ *     read-only subcommands, spawned with argv arrays (never a shell), with
+ *     executable repository config overridden and a scrubbed environment, so
+ *     neither block content nor a target repository's config can inject
+ *     anything; claimed files are only ever probed, never written;
+ *   - the completion block is DATA: its claimed commits are checked where they
+ *     claim to live, but they never choose the repository file claims are
+ *     checked in (only the parent-supplied repo or the child's cwd does);
+ *   - GATES and the parent-named `--rerun` are NOT read-only. Each is run by
+ *     `/bin/bash -c` in the child's cwd with the caller's privileges, so it is
+ *     arbitrary shell in the parent's context. Treat a GATES block as trusted,
+ *     parent-authored text; the literal denylist in gates.ts is a courtesy
+ *     against obvious mistakes, NOT a sandbox (and not a read-only boundary);
+ *   - commands claimed by the child are recorded, never re-run automatically.
  *
  * Verdict precedence: any contradicted claim → `contradicted` (exit 20);
  * else any unverifiable claim (or nothing independently checkable) →
