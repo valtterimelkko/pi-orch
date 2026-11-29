@@ -1,6 +1,6 @@
 {
   "$schema": "pi-orch-contract-snapshot/v1",
-  "contractVersion": "1.71.0",
+  "contractVersion": "1.72.0",
   "source": {
     "typeFiles": [
       "server/src/internal-api/types.ts",
